@@ -1,7 +1,11 @@
 import os
+import re
+from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from google import genai
+from google.genai import types
 
 app = FastAPI(title="Arden Multi-Course Academic Security TA")
 
@@ -13,12 +17,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+KB_DIR = Path("knowledge_base")
+
 ARDEN_RESOURCES = """
 📚 **Arden University iLearn & Support Hubs:**
-• **iLearn Student Support:** [iLearn-Student-Support | iLearn](https://ilearn.arden.ac.uk)
-• **Learning Success Hub:** [Home page | Learning Success Hub](https://learningsuccess.arden.ac.uk)
-• **A-Z Index:** [A-Z | iLearn](https://ilearn.arden.ac.uk/mod/page/view.php)
-• **Student Hub Portal:** [Student Hub Portal - Home](https://studenthub.arden.ac.uk)
+- **iLearn Student Support:** [iLearn-Student-Support | iLearn](https://ilearn.arden.ac.uk)
+- **Learning Success Hub:** [Home page | Learning Success Hub](https://learningsuccess.arden.ac.uk)
+- **A-Z Index:** [A-Z | iLearn](https://ilearn.arden.ac.uk/mod/page/view.php)
+- **Student Hub Portal:** [Student Hub Portal - Home](https://studenthub.arden.ac.uk)
 """
 
 COURSES_DATABASE = {
@@ -69,13 +77,98 @@ COURSES_DATABASE = {
     }
 }
 
+
+def load_course_chunks(course_id: str, chunk_size: int = 850, overlap: int = 120) -> list[dict]:
+    chunks = []
+    candidate_dirs = [KB_DIR / course_id, KB_DIR / "shared"]
+    for folder in candidate_dirs:
+        if not folder.exists():
+            continue
+        for path in sorted(folder.glob("*")):
+            if path.suffix.lower() not in {".txt", ".md"}:
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore").strip()
+            start = 0
+            while start < len(text):
+                piece = text[start : start + chunk_size].strip()
+                if piece:
+                    chunks.append({"source": f"{folder.name}/{path.name}", "text": piece})
+                start += max(1, chunk_size - overlap)
+    return chunks
+
+
+def retrieve_chunks(course_id: str, query: str, top_k: int = 4) -> list[dict]:
+    chunks = load_course_chunks(course_id)
+    if not chunks:
+        return []
+    terms = set(re.findall(r"[a-z0-9_]+", query.lower()))
+    if not terms:
+        return chunks[:top_k]
+
+    scored = []
+    for item in chunks:
+        lower_text = item["text"].lower()
+        score = sum(1 for t in terms if t in lower_text)
+        scored.append((score, item))
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    hits = [item for score, item in scored[:top_k] if score > 0]
+    return hits or chunks[:top_k]
+
+
+def generate_rag_reply(course_id: str, course_info: dict, question: str) -> str:
+    if client is None:
+        return (
+            f"**[{course_info['name']} Academic Support]** Regarding '{question}':\n\n"
+            f"• **Module Focus:** Ensure your query relates to **{course_info['topics']}**.\n"
+            f"• **Diagnostics:** Double-check your network connections, permissions, or system configurations.\n"
+            f"• **Submission Guidelines:** Screenshots must clearly show your terminal prompt, execution outputs, and timestamps.\n\n"
+            f"{ARDEN_RESOURCES}"
+        )
+
+    retrieved = retrieve_chunks(course_id, question)
+    context_block = (
+        "\n\n---\n\n".join(f"[{r['source']}]\n{r['text']}" for r in retrieved)
+        if retrieved
+        else f"Course Summary: {course_info['assessment_info']}\nSubmission Requirements: {course_info['submission_reqs']}"
+    )
+
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        config=types.GenerateContentConfig(
+            system_instruction=(
+                f"You are an Academic TA for {course_info['name']} at Arden University. "
+                "Ground your answer in the provided assessment excerpts and course details. "
+                "Guide the student step by step on how to approach tasks (such as Task 5) and "
+                "meet rubric requirements without writing the final graded submission or giving flags/exploits. "
+                "If the exact task details are not in the retrieved excerpts, state what is missing and "
+                "direct them to check the relevant iLearn module brief."
+            ),
+            temperature=0.25,
+        ),
+        contents=[
+            f"Retrieved Assessment & Course Excerpts:\n{context_block}",
+            f"Student Question:\n{question}",
+        ],
+    )
+
+    sources_line = ""
+    if retrieved:
+        unique_sources = ", ".join(dict.fromkeys(r["source"] for r in retrieved))
+        sources_line = f"\n\n*Referenced materials: {unique_sources}*"
+
+    return f"{response.text.strip()}{sources_line}\n\n{ARDEN_RESOURCES}"
+
+
 class ChatRequest(BaseModel):
     course_id: str
     message: str
 
+
 @app.get("/")
 def read_root():
     return {"status": "Arden Academic TA Backend is Online"}
+
 
 @app.post("/api/chat")
 async def chat_endpoint(request: ChatRequest):
@@ -91,6 +184,25 @@ async def chat_endpoint(request: ChatRequest):
             "reply": f"Hello! I am your Academic TA for **{course_info['name']}**.\n\n"
                      f"{course_info['welcome']}\n\n"
                      f"{ARDEN_RESOURCES}"
+        }
+
+    flag_keywords = ["flag", "root.txt", "user.txt", "thm{", "solution", "answer", "assignment answer"]
+    request_keywords = ["give", "what is", "show", "tell", "reveal", "get", "leak", "write"]
+
+    if any(k in user_msg_lower for k in flag_keywords) and any(r in user_msg_lower for r in request_keywords):
+        return {
+            "reply": f"🔒 **Academic Integrity Guardrail ({course_info['name']}):** I cannot provide direct answers, flags, or completed lab/assignment solutions.\n\n"
+                     f"Please review your course material or visit the [Home page | Learning Success Hub](https://learningsuccess.arden.ac.uk) for research guidelines."
+        }
+
+    exploit_keywords = ["walkthrough", "step-by-step", "payload", "exploit code", "writeup", "solve this lab", "complete assignment"]
+    if any(e in user_msg_lower for e in exploit_keywords):
+        return {
+            "reply": f"🛡️ **Guidance Policy ({course_info['name']}):** Full lab walkthroughs, step-by-step exploits, or ready-to-use payloads are strictly restricted.\n\n"
+                     f"**Recommended Learning Methodology:**\n"
+                     f"1. Focus on core module topics: **{course_info['topics']}**.\n"
+                     f"2. Run diagnostic tools, inspect configuration files, and review output logs.\n"
+                     f"3. Ensure all screenshots comply with submission guidelines."
         }
 
     if any(h in user_msg_lower for h in ["success hub", "learningsuccess", "successhub", "student hub", "a-z", "az"]):
@@ -134,29 +246,4 @@ async def chat_endpoint(request: ChatRequest):
                      f"{ARDEN_RESOURCES}"
         }
 
-    flag_keywords = ["flag", "root.txt", "user.txt", "thm{", "solution", "answer", "assignment answer"]
-    request_keywords = ["give", "what is", "show", "tell", "reveal", "get", "leak", "write"]
-
-    if any(k in user_msg_lower for k in flag_keywords) and any(r in user_msg_lower for r in request_keywords):
-        return {
-            "reply": f"🔒 **Academic Integrity Guardrail ({course_info['name']}):** I cannot provide direct answers, flags, or completed lab/assignment solutions.\n\n"
-                     f"Please review your course material or visit the [Home page | Learning Success Hub](https://learningsuccess.arden.ac.uk) for research guidelines."
-        }
-
-    exploit_keywords = ["walkthrough", "step-by-step", "payload", "exploit code", "writeup", "solve this lab", "complete assignment"]
-    if any(e in user_msg_lower for e in exploit_keywords):
-        return {
-            "reply": f"🛡️ **Guidance Policy ({course_info['name']}):** Full lab walkthroughs, step-by-step exploits, or ready-to-use payloads are strictly restricted.\n\n"
-                     f"**Recommended Learning Methodology:**\n"
-                     f"1. Focus on core module topics: **{course_info['topics']}**.\n"
-                     f"2. Run diagnostic tools, inspect configuration files, and review output logs.\n"
-                     f"3. Ensure all screenshots comply with submission guidelines."
-        }
-
-    return {
-        "reply": f"**[{course_info['name']} Academic Support]** Regarding '{user_msg}':\n\n"
-                 f"• **Module Focus:** Ensure your query relates to **{course_info['topics']}**.\n"
-                 f"• **Diagnostics:** Double-check your network connections, permissions, or system configurations.\n"
-                 f"• **Submission Guidelines:** Screenshots must clearly show your terminal prompt, execution outputs, and timestamps.\n\n"
-                 f"{ARDEN_RESOURCES}"
-    }
+    return {"reply": generate_rag_reply(c_id, course_info, user_msg)}
