@@ -1,4 +1,6 @@
 fastapi
 uvicorn
+google-genai
 pydantic
-gunicorn
+httpx
+beautifulsoup4
